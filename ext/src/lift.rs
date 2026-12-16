@@ -1,12 +1,15 @@
 //! Batched lifting of many maps through one target complex, one bidegree at a time.
 use std::{
     any::Any,
+    future::Future,
     ops::Range,
+    pin::Pin,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
+    task::{Context, Poll, Waker},
 };
 
 use algebra::module::Module;
@@ -16,48 +19,143 @@ use sseq::coordinates::Bidegree;
 
 use crate::{chain_complex::ChainComplex, utils::parallel};
 
-/// Outcome of the part of a lift step that runs before its quasi-inverse solve.
+/// Where a lift step gets its quasi-inverse solves from; see [`Lifter::lift`].
 ///
-/// A step stops there so that [`MultiLift`] can gather the vectors of many steps at a bidegree
-/// before any of them is solved; a single-map caller completes it at once with [`Self::solve`].
-pub enum LiftPrep<'a> {
-    /// The step needed no quasi-inverse and is already finished; carries the range of
-    /// newly-contiguous input degrees.
-    Done(Range<i32>),
-    /// The step needs a quasi-inverse solve.
-    NeedsLift(LiftRequest<'a>),
+/// A step is an `async` function that awaits [`Lifter::lift`] at the point where it needs vectors
+/// lifted. What happens there depends on who runs the step:
+///
+/// - A single-map caller passes [`Lifter::immediate`], which solves on the spot, and runs the step
+///   with [`run_now`].
+/// - [`MultiLift`] gives each step of a bidegree a lifter that parks the step instead, so it can
+///   gather the vectors of every step before solving them together, and then resumes the steps.
+pub struct Lifter<'a>(Mode<'a>);
+
+/// The two behaviours of a [`Lifter`].
+enum Mode<'a> {
+    /// Solve against this target as soon as a lift is requested.
+    Immediate(&'a dyn Solve),
+    /// Park the step with its request in the slot until [`MultiLift`] has solved it.
+    Batched(Mutex<Slot>),
 }
 
-impl<'a> LiftPrep<'a> {
-    /// The request still to be solved, if the step did not finish by itself.
-    pub fn into_request(self) -> Option<LiftRequest<'a>> {
-        match self {
-            Self::Done(_) => None,
-            Self::NeedsLift(request) => Some(request),
-        }
+/// What a parked step and [`MultiLift`] hand each other through a batched [`Lifter`].
+#[derive(Default)]
+enum Slot {
+    /// The step is not waiting for a lift.
+    #[default]
+    Idle,
+    /// The step is parked until these vectors are lifted at `b`.
+    Requested { b: Bidegree, inputs: Vec<FpVector> },
+    /// The lifts of the requested vectors, for the step to pick up when it is next polled.
+    Solved(Vec<FpVector>),
+}
+
+impl<'a> Lifter<'a> {
+    /// A lifter that solves each request against `target` as soon as it is made, so that a step
+    /// using it never parks.
+    pub fn immediate<CC: ChainComplex>(target: &'a CC) -> Self {
+        Self(Mode::Immediate(target))
     }
 
-    /// Complete the step by itself, lifting its inputs through `target` at bidegree `b`. Returns
-    /// the range of newly-contiguous input degrees.
+    /// A lifter that parks its step at each request, for [`MultiLift`] to solve.
+    fn batched() -> Self {
+        Self(Mode::Batched(Mutex::new(Slot::Idle)))
+    }
+
+    /// Lift `inputs` through the quasi-inverse of the target at bidegree `b`; the `i`th result
+    /// lifts `inputs[i]`.
     ///
     /// # Errors
     ///
-    /// A [`LiftError`] if `target` cannot lift at `b`, or whatever the step's `finish` reports.
-    pub fn solve<CC: ChainComplex>(self, target: &CC, b: Bidegree) -> anyhow::Result<Range<i32>> {
-        let request = match self {
-            Self::Done(range) => return Ok(range),
-            Self::NeedsLift(request) => request,
-        };
-        let dim = target.module(b.s()).dimension(b.t());
-        let mut results = vec![FpVector::new(target.prime(), dim); request.inputs.len()];
-        if !request.inputs.is_empty()
-            && !target.apply_quasi_inverse(&mut results, b, &request.inputs)
-        {
-            return Err(LiftError { b }.into());
+    /// If the target cannot lift at `b`; see [`LiftError`].
+    pub async fn lift(
+        &self,
+        b: Bidegree,
+        inputs: Vec<FpVector>,
+    ) -> Result<Vec<FpVector>, LiftError> {
+        if inputs.is_empty() {
+            return Ok(Vec::new());
         }
-        (request.finish)(&results)
+        match &self.0 {
+            Mode::Immediate(target) => target.solve(b, &inputs),
+            Mode::Batched(slot) => {
+                *slot.lock().unwrap() = Slot::Requested { b, inputs };
+                // No waker is involved: `MultiLift` polls the step again once it has filled the
+                // slot.
+                let results = std::future::poll_fn(|_| {
+                    let mut slot = slot.lock().unwrap();
+                    match std::mem::take(&mut *slot) {
+                        Slot::Solved(results) => Poll::Ready(results),
+                        waiting => {
+                            *slot = waiting;
+                            Poll::Pending
+                        }
+                    }
+                })
+                .await;
+                Ok(results)
+            }
+        }
+    }
+
+    /// The request a parked step is waiting on.
+    fn take_request(&self) -> (Bidegree, Vec<FpVector>) {
+        let Mode::Batched(slot) = &self.0 else {
+            unreachable!("only a batched lifter parks its step");
+        };
+        match std::mem::take(&mut *slot.lock().unwrap()) {
+            Slot::Requested { b, inputs } => (b, inputs),
+            _ => panic!("a step parked on something other than `Lifter::lift`"),
+        }
+    }
+
+    /// Hand a parked step the lifts of its request.
+    fn fulfil(&self, results: Vec<FpVector>) {
+        let Mode::Batched(slot) = &self.0 else {
+            unreachable!("only a batched lifter parks its step");
+        };
+        *slot.lock().unwrap() = Slot::Solved(results);
     }
 }
+
+/// [`ChainComplex::apply_quasi_inverse`] without the type parameters, so that a [`Lifter`] need not
+/// name its target's type.
+trait Solve: Sync {
+    /// Lift `inputs` through the quasi-inverse at `b`, or fail if it is unavailable.
+    fn solve(&self, b: Bidegree, inputs: &[FpVector]) -> Result<Vec<FpVector>, LiftError>;
+}
+
+impl<CC: ChainComplex> Solve for CC {
+    fn solve(&self, b: Bidegree, inputs: &[FpVector]) -> Result<Vec<FpVector>, LiftError> {
+        let dim = self.module(b.s()).dimension(b.t());
+        let mut results = vec![FpVector::new(self.prime(), dim); inputs.len()];
+        if self.apply_quasi_inverse(&mut results, b, inputs) {
+            Ok(results)
+        } else {
+            Err(LiftError { b })
+        }
+    }
+}
+
+/// Run a step that was given a [`Lifter::immediate`] to completion.
+///
+/// # Panics
+///
+/// If the step parks, which only a step driven by [`MultiLift`] does.
+pub fn run_now<T>(step: impl Future<Output = T>) -> T {
+    match poll(std::pin::pin!(step)) {
+        Poll::Ready(output) => output,
+        Poll::Pending => panic!("a step run with `run_now` must use an immediate `Lifter`"),
+    }
+}
+
+/// Poll `step` without a waker to notify; see [`Lifter::lift`].
+fn poll<T>(step: Pin<&mut (impl Future<Output = T> + ?Sized)>) -> Poll<T> {
+    step.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// A step of a [`Liftable`], run by polling it; see [`Liftable::step`].
+pub type LiftStep<'a> = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
 
 /// Something built by a sequence of quasi-inverse solves against a common target complex, one
 /// target bidegree at a time.
@@ -70,37 +168,23 @@ impl<'a> LiftPrep<'a> {
 /// *same* target quasi-inverse at a given bidegree, so [`MultiLift`] can gather a batch across
 /// implementors of different kinds and solve it once.
 ///
-/// The interface is deliberately free of the target/source type parameters: `prepare` returns plain
-/// vectors to lift plus a boxed continuation, so the driver never needs to name a liftable's
-/// internal state.
+/// The interface is deliberately free of the target/source type parameters: a step is a boxed
+/// future that asks its [`Lifter`] for lifts of plain vectors, so the driver never needs to name a
+/// liftable's internal state.
 pub trait Liftable: Sync + Send {
-    /// Prepare the lift at target bidegree `b`.
+    /// The step of this liftable whose quasi-inverse solve is at target bidegree `b`.
     ///
-    /// Returns `None` if this liftable has no quasi-inverse work at `b` — out of range, already
-    /// computed, or a step (augmentation, zero-dimensional) it finished itself. Otherwise returns
-    /// the vectors to lift at `b` and a continuation that finishes the step once their lifts are
-    /// known.
-    fn prepare(&self, b: Bidegree) -> Option<LiftRequest<'_>>;
+    /// Returns `None` if this liftable has nothing to do at `b` because it is out of range.
+    /// Otherwise the step does its work when polled, awaiting `lifter` for the lifts it needs at
+    /// `b`; a step that turns out to need none (already computed, an augmentation step,
+    /// zero-dimensional) completes without asking. A step fails only on inputs that do not lift.
+    fn step<'a>(&'a self, b: Bidegree, lifter: &'a Lifter<'a>) -> Option<LiftStep<'a>>;
 
     /// Whether this lifts through `target`, so [`MultiLift::new`] can check that every participant
     /// shares one. Implementors compare it against their own target by identity, not by value: two
     /// equal-looking complexes have unrelated quasi-inverse stores.
     fn lifts_through(&self, target: &dyn Any) -> bool;
 }
-
-/// The inputs to lift at one bidegree together with a continuation to finish the step.
-pub struct LiftRequest<'a> {
-    /// Vectors to lift, i.e. the `inputs` passed to `apply_quasi_inverse` at this bidegree.
-    pub inputs: Vec<FpVector>,
-    /// Called exactly once with the lifted `results` (`results[i]` lifts `inputs[i]`) to complete
-    /// the step (scatter the results, record generators). Returns the range of newly-contiguous
-    /// input degrees, or an error if the results show the inputs did not lift. `Send` because
-    /// [`MultiLift`] prepares the liftables of a bidegree in parallel.
-    pub finish: LiftFinish<'a>,
-}
-
-/// The continuation of a [`LiftRequest`].
-pub type LiftFinish<'a> = Box<dyn FnOnce(&[FpVector]) -> anyhow::Result<Range<i32>> + Send + 'a>;
 
 /// A [`MultiLift`] sweep stopped because the shared target could not lift at a bidegree.
 ///
@@ -139,7 +223,7 @@ impl std::error::Error for LiftError {}
 /// once and shared across all of them rather than recomputed once per liftable.
 ///
 /// Each output bidegree is a rayon task, started once the bidegrees it depends on are done, and its
-/// liftables are prepared in parallel. This follows the resolution's own scheduler: every fan-out
+/// liftables run up to their lift in parallel. This follows the resolution's own scheduler: every fan-out
 /// inside a bidegree is a `ParallelGuard`ed region, and a bidegree task that starts on a thread
 /// waiting inside one (i.e. stolen by it) hands itself back to be spawned again instead of running
 /// there. Otherwise a cheap bidegree's fan-out could wait
@@ -234,8 +318,9 @@ impl<CC: ChainComplex + Sync> MultiLift<CC> {
         sweep.failure.into_result()
     }
 
-    /// Process one output bidegree: gather every participating liftable's inputs, do one batched
-    /// lift, then finish each. Returns the newly-contiguous frontier of this output row.
+    /// Process one output bidegree: run every participating liftable's step up to its lift, do one
+    /// batched lift for all of them, then let each finish. Returns the newly-contiguous frontier of
+    /// this output row.
     ///
     /// If the batched lift fails, or another cell has already failed, the cell records the failure
     /// and returns an empty frontier, so nothing that depends on it is scheduled and the sweep
@@ -250,37 +335,62 @@ impl<CC: ChainComplex + Sync> MultiLift<CC> {
         if failure.is_set() {
             return b.t()..b.t();
         }
-        let p = self.target.prime();
 
-        let mut inputs: Vec<FpVector> = Vec::new();
-        let mut finishers: Vec<(LiftFinish<'_>, Range<usize>)> = Vec::new();
-
-        // Each `prepare` reads only shared data and returns its own pending state, so the
-        // liftables are independent; collecting them in order keeps the batch deterministic.
-        let requests =
-            parallel::guarded_map(self.liftables.len(), |i| self.liftables[i].prepare(b));
-        for mut req in requests.into_iter().flatten() {
-            let start = inputs.len();
-            inputs.append(&mut req.inputs);
-            finishers.push((req.finish, start..inputs.len()));
+        /// The outcome of polling a step: a step fails only on inputs that do not lift, which is a
+        /// caller error rather than a missing quasi-inverse.
+        fn is_done(polled: Poll<anyhow::Result<()>>) -> bool {
+            match polled {
+                Poll::Ready(result) => {
+                    result.unwrap_or_else(|e| panic!("{e:#}"));
+                    true
+                }
+                Poll::Pending => false,
+            }
         }
 
-        // Every liftable at output `b` lifts through the same quasi-inverse, so all results have
-        // the target's module dimension at `b`.
-        let fx_dim = self.target.module(b.s()).dimension(b.t());
-        let mut results = vec![FpVector::new(p, fx_dim); inputs.len()];
-        if !inputs.is_empty() && !self.target.apply_quasi_inverse(&mut results, b, &inputs) {
-            // Drop the finishers unrun: finishing with unlifted (zero) results would record wrong
-            // values as if they were computed.
-            failure.set(LiftError { b });
-            return b.t()..b.t();
-        }
-        // Run every finisher, even when a liftable contributed no inputs (a zero-dimensional step):
-        // its finish still has to register/extend the step so later reads of that bidegree see it.
-        // A no-input finisher receives an empty `results` slice. A finisher fails only on inputs
-        // that do not lift, which is a caller error rather than a missing quasi-inverse.
-        for (finish, range) in finishers {
-            finish(&results[range]).unwrap_or_else(|e| panic!("{e:#}"));
+        let lifters: Vec<Lifter> = std::iter::repeat_with(Lifter::batched)
+            .take(self.liftables.len())
+            .collect();
+
+        // Each step reads only shared data and writes only its own liftable, so the steps are
+        // independent; collecting them in order keeps the batch deterministic.
+        let mut parked: Vec<(&Lifter, LiftStep<'_>)> =
+            parallel::guarded_map(self.liftables.len(), |i| {
+                let lifter = &lifters[i];
+                let mut step = self.liftables[i].step(b, lifter)?;
+                (!is_done(poll(step.as_mut()))).then_some((lifter, step))
+            })
+            .into_iter()
+            .flatten()
+            .collect();
+
+        // A step usually lifts once, so this runs once; a step that lifts again joins the next
+        // batch.
+        while !parked.is_empty() {
+            let mut inputs: Vec<FpVector> = Vec::new();
+            let mut counts: Vec<usize> = Vec::with_capacity(parked.len());
+            for (lifter, _) in &parked {
+                let (at, mut request) = lifter.take_request();
+                assert_eq!(
+                    at, b,
+                    "a step in a MultiLift cell must lift at the cell's bidegree"
+                );
+                counts.push(request.len());
+                inputs.append(&mut request);
+            }
+
+            let mut results = match self.target.solve(b, &inputs) {
+                Ok(results) => results.into_iter(),
+                Err(error) => {
+                    // Drop the parked steps unresumed: nothing they would record is valid.
+                    failure.set(error);
+                    return b.t()..b.t();
+                }
+            };
+            for ((lifter, _), count) in parked.iter().zip(counts) {
+                lifter.fulfil(results.by_ref().take(count).collect());
+            }
+            parked.retain_mut(|(_, step)| !is_done(poll(step.as_mut())));
         }
 
         // `completion` tracks the contiguous frontier of finished degrees per output row (s-value).

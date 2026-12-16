@@ -18,7 +18,7 @@ use sseq::coordinates::{Bidegree, BidegreeGenerator, BidegreeRange};
 
 use crate::{
     chain_complex::{AugmentedChainComplex, BoundedChainComplex, ChainComplex, FreeChainComplex},
-    lift::{LiftPrep, LiftRequest, Liftable},
+    lift::{self, LiftError, LiftStep, Liftable, Lifter},
     save::{SaveDirectory, SaveKind},
 };
 
@@ -288,22 +288,23 @@ where
         input: Bidegree,
         extra_images: Option<Vec<FpVector>>,
     ) -> Range<i32> {
-        self.prepare_step(input, extra_images)
-            .solve(&*self.target, input - self.shift)
-            .unwrap_or_else(|e| panic!("{e:#}"))
+        let lifter = Lifter::immediate(&*self.target);
+        lift::run_now(self.extend_step_with(input, extra_images, &lifter))
+            .unwrap_or_else(|e| panic!("{e}"))
     }
 
-    /// The part of a lift step *before* the quasi-inverse solve: it resolves the cases that need no
-    /// quasi-inverse (already computed, loaded from the save store, zero-dimensional, or an
-    /// augmentation step) itself, returning [`LiftPrep::Done`]; otherwise it returns
-    /// [`LiftPrep::NeedsLift`] with the fdx vectors to lift at `output = input - shift`, whose
-    /// `finish` scatters the lifts into the outputs, persists the chain map and registers the
-    /// generators.
-    pub(crate) fn prepare_step(
+    /// [`Self::extend_step_raw`], with the quasi-inverse solve at `output = input - shift` left to
+    /// `lifter`.
+    ///
+    /// # Errors
+    ///
+    /// If `lifter` cannot lift at `output`.
+    pub(crate) async fn extend_step_with(
         &self,
         input: Bidegree,
         extra_images: Option<Vec<FpVector>>,
-    ) -> LiftPrep<'_> {
+        lifter: &Lifter<'_>,
+    ) -> Result<Range<i32>, LiftError> {
         let output = input - self.shift;
         assert!(self.target.has_computed_bidegree(output));
         assert!(self.source.has_computed_bidegree(input));
@@ -313,7 +314,7 @@ where
         if input.t() < f_cur.next_degree() {
             assert!(extra_images.is_none());
             // We need to signal to compute the dependents of this
-            return LiftPrep::Done(input.t()..input.t() + 1);
+            return Ok(input.t()..input.t() + 1);
         }
 
         let p = self.source.prime();
@@ -322,7 +323,7 @@ where
         let fx_dimension = f_cur.target().dimension(output.t());
 
         if num_gens == 0 || fx_dimension == 0 {
-            return LiftPrep::Done(f_cur.add_generators_from_rows_ooo(
+            return Ok(f_cur.add_generators_from_rows_ooo(
                 input.t(),
                 vec![FpVector::new(p, fx_dimension); num_gens],
             ));
@@ -342,14 +343,14 @@ where
                     }),
                 );
             }
-            return LiftPrep::Done(f_cur.add_generators_from_rows_ooo(input.t(), outputs));
+            return Ok(f_cur.add_generators_from_rows_ooo(input.t(), outputs));
         }
 
         if output.s() == 0 {
             let outputs =
                 extra_images.unwrap_or_else(|| vec![FpVector::new(p, fx_dimension); num_gens]);
             self.save_chain_map(input, &outputs);
-            return LiftPrep::Done(f_cur.add_generators_from_rows_ooo(input.t(), outputs));
+            return Ok(f_cur.add_generators_from_rows_ooo(input.t(), outputs));
         }
 
         let mut outputs = vec![FpVector::new(p, fx_dimension); num_gens];
@@ -402,18 +403,13 @@ where
                 .flatten()
                 .collect();
 
-        LiftPrep::NeedsLift(LiftRequest {
-            inputs: fdx_vectors,
-            // `results[i]` fills output row `qi_rows[i]`; the other rows hold the extra images.
-            finish: Box::new(move |results| {
-                assert_eq!(results.len(), qi_rows.len());
-                for (&k, result) in qi_rows.iter().zip(results) {
-                    outputs[k].assign(result);
-                }
-                self.save_chain_map(input, &outputs);
-                Ok(f_cur.add_generators_from_rows_ooo(input.t(), outputs))
-            }),
-        })
+        let results = lifter.lift(output, fdx_vectors).await?;
+        assert_eq!(results.len(), qi_rows.len());
+        for (k, result) in qi_rows.into_iter().zip(results) {
+            outputs[k] = result;
+        }
+        self.save_chain_map(input, &outputs);
+        Ok(f_cur.add_generators_from_rows_ooo(input.t(), outputs))
     }
 
     /// Write the chain map's value at `input` to the save store, if there is one to write to.
@@ -436,7 +432,7 @@ where
     CC1::Algebra: MuAlgebra<U>,
     CC2: ChainComplex<Algebra = CC1::Algebra> + 'static,
 {
-    fn prepare(&self, b: Bidegree) -> Option<LiftRequest<'_>> {
+    fn step<'a>(&'a self, b: Bidegree, lifter: &'a Lifter<'a>) -> Option<LiftStep<'a>> {
         let input = b + self.shift;
         if input.s() < self.shift.s()
             || !self.source.has_computed_bidegree(input)
@@ -444,7 +440,10 @@ where
         {
             return None;
         }
-        self.prepare_step(input, None).into_request()
+        Some(Box::pin(async move {
+            self.extend_step_with(input, None, lifter).await?;
+            Ok(())
+        }))
     }
 
     fn lifts_through(&self, target: &dyn std::any::Any) -> bool {

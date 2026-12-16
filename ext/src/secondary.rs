@@ -34,7 +34,7 @@ pub use crate::{
 };
 use crate::{
     chain_complex::{ChainComplex, FreeChainComplex},
-    lift::{LiftError, LiftPrep, LiftRequest, Liftable, MultiLift},
+    lift::{self, LiftError, LiftStep, Liftable, Lifter, MultiLift},
     save::{SaveDirectory, SaveKind},
 };
 
@@ -525,113 +525,111 @@ pub trait SecondaryLift: Sync + Sized {
     /// `self.try_compute_homotopy_step(b).unwrap()`.
     #[tracing::instrument(skip(self), fields(%b))]
     fn try_compute_homotopy_step(&self, b: Bidegree) -> anyhow::Result<std::ops::Range<i32>> {
-        let target_b = b - self.shift() - Bidegree::s_t(0, 1);
-        self.prepare_homotopy_step(b)
-            .solve(&*self.target(), target_b)
+        let target = self.target();
+        let lifter = Lifter::immediate(&*target);
+        lift::run_now(self.homotopy_step_with(b, &lifter))
     }
 
-    /// The part of a homotopy step *before* the quasi-inverse solve at `target_b = b - shift -
-    /// (0, 1)`. Resolves the cases that need no quasi-inverse (already computed, or loaded from the
-    /// save store) itself, returning [`LiftPrep::Done`]; otherwise it returns
-    /// [`LiftPrep::NeedsLift`] with the intermediates to lift, whose `finish` verifies the lift (at
-    /// the bottom non-trivial row), persists the homotopy, deletes the consumed intermediate files
-    /// and registers the generators. `finish` fails when the input does not lift to a secondary
-    /// homotopy.
+    /// [`Self::try_compute_homotopy_step`], with the quasi-inverse solve at `target_b = b - shift -
+    /// (0, 1)` left to `lifter`.
     ///
     /// Assumes the intermediates have already been computed (via
     /// [`compute_intermediates`](Self::compute_intermediates)).
-    fn prepare_homotopy_step(&self, b: Bidegree) -> LiftPrep<'_> {
-        let homotopy = &self.homotopies()[b.s()];
-        if homotopy.homotopies.next_degree() > b.t() {
-            return LiftPrep::Done(b.t()..b.t() + 1);
-        }
-        let p = self.prime();
-        let shift = self.shift();
-        let target_b = b - shift - Bidegree::s_t(0, 1);
-
-        let d = self.source().differential(b.s());
-        let source = self.source().module(b.s());
-        let target = self.target();
-        let num_gens = source.number_of_gens_in_degree(b.t());
-        let target_dim = target.module(target_b.s()).dimension(target_b.t());
-
-        if let Some(store) = self.save_dir().store()
-            && let Some(data) = store.read(SaveKind::SecondaryHomotopy, b).unwrap()
-        {
-            let mut cursor = &data[..];
-            let mut results = Vec::with_capacity(num_gens);
-            for _ in 0..num_gens {
-                results.push(FpVector::from_bytes(p, target_dim, &mut cursor).unwrap());
+    ///
+    /// The future is declared `Send`, which an `async fn` in a trait cannot be, so that
+    /// [`MultiLift`] can poll it from any thread.
+    fn homotopy_step_with(
+        &self,
+        b: Bidegree,
+        lifter: &Lifter<'_>,
+    ) -> impl Future<Output = anyhow::Result<std::ops::Range<i32>>> + Send {
+        async move {
+            let homotopy = &self.homotopies()[b.s()];
+            if homotopy.homotopies.next_degree() > b.t() {
+                return Ok(b.t()..b.t() + 1);
             }
-            return LiftPrep::Done(
-                self.homotopies()[b.s()]
+            let p = self.prime();
+            let shift = self.shift();
+            let target_b = b - shift - Bidegree::s_t(0, 1);
+
+            let d = self.source().differential(b.s());
+            let source = self.source().module(b.s());
+            let target = self.target();
+            let num_gens = source.number_of_gens_in_degree(b.t());
+            let target_dim = target.module(target_b.s()).dimension(target_b.t());
+
+            if let Some(store) = self.save_dir().store()
+                && let Some(data) = store.read(SaveKind::SecondaryHomotopy, b).unwrap()
+            {
+                let mut cursor = &data[..];
+                let mut results = Vec::with_capacity(num_gens);
+                for _ in 0..num_gens {
+                    results.push(FpVector::from_bytes(p, target_dim, &mut cursor).unwrap());
+                }
+                return Ok(self.homotopies()[b.s()]
                     .homotopies
-                    .add_generators_from_rows_ooo(b.t(), results),
-            );
-        }
-
-        let tracing_span = tracing::Span::current();
-        let get_intermediate = |i| {
-            let _tracing_guard = tracing_span.enter();
-
-            let g = BidegreeGenerator::new(b, i);
-            let mut v = self.get_intermediate(g);
-            if g.s() > shift.s() + 1 {
-                self.homotopies()[g.s() - 1].homotopies.apply(
-                    v.as_slice_mut(),
-                    1,
-                    g.t(),
-                    d.output(g.t(), g.idx()).as_slice(),
-                );
+                    .add_generators_from_rows_ooo(b.t(), results));
             }
-            v
-        };
 
-        let intermediates: Vec<FpVector> =
-            crate::utils::parallel::guarded_map(num_gens, get_intermediate);
+            let tracing_span = tracing::Span::current();
+            let get_intermediate = |i| {
+                let _tracing_guard = tracing_span.enter();
 
-        // The lift-validity check needs the intermediates as they are *before* the solve, but
-        // they are moved out to be lifted, so keep a copy where that check runs.
-        let presolve_intermediates = (b.s() == shift.s() + 1).then(|| intermediates.clone());
-
-        LiftPrep::NeedsLift(LiftRequest {
-            inputs: intermediates,
-            finish: Box::new(move |results| {
-                if let Some(mut check) = presolve_intermediates {
-                    // Check that we indeed had a lift.
-                    let d = target.differential(target_b.s());
-                    for (src, tgt) in std::iter::zip(results, &mut check) {
-                        d.apply(tgt.as_slice_mut(), p - 1, target_b.t(), src.as_slice());
-                        anyhow::ensure!(
-                            tgt.is_zero(),
-                            "secondary: Failed to lift at {b}. This likely indicates an invalid \
-                             input."
-                        );
-                    }
+                let g = BidegreeGenerator::new(b, i);
+                let mut v = self.get_intermediate(g);
+                if g.s() > shift.s() + 1 {
+                    self.homotopies()[g.s() - 1].homotopies.apply(
+                        v.as_slice_mut(),
+                        1,
+                        g.t(),
+                        d.output(g.t(), g.idx()).as_slice(),
+                    );
                 }
+                v
+            };
 
-                if let Some(store) = self.save_dir().store() {
-                    let mut buf = Vec::new();
-                    for row in results {
-                        row.to_bytes(&mut buf).unwrap();
-                    }
-                    store.write(SaveKind::SecondaryHomotopy, b, &buf).unwrap();
+            let intermediates: Vec<FpVector> =
+                crate::utils::parallel::guarded_map(num_gens, get_intermediate);
 
-                    for i in 0..num_gens {
-                        store
-                            .delete(
-                                SaveKind::SecondaryIntermediate,
-                                BidegreeGenerator::new(b, i),
-                            )
-                            .unwrap();
-                    }
+            // The lift-validity check needs the intermediates as they are *before* the solve, but
+            // they are moved out to be lifted, so keep a copy where that check runs.
+            let presolve_intermediates = (b.s() == shift.s() + 1).then(|| intermediates.clone());
+
+            let results = lifter.lift(target_b, intermediates).await?;
+
+            if let Some(mut check) = presolve_intermediates {
+                // Check that we indeed had a lift.
+                let d = target.differential(target_b.s());
+                for (src, tgt) in std::iter::zip(&results, &mut check) {
+                    d.apply(tgt.as_slice_mut(), p - 1, target_b.t(), src.as_slice());
+                    anyhow::ensure!(
+                        tgt.is_zero(),
+                        "secondary: Failed to lift at {b}. This likely indicates an invalid input."
+                    );
                 }
+            }
 
-                Ok(self.homotopies()[b.s()]
-                    .homotopies
-                    .add_generators_from_rows_ooo(b.t(), results.to_vec()))
-            }),
-        })
+            if let Some(store) = self.save_dir().store() {
+                let mut buf = Vec::new();
+                for row in &results {
+                    row.to_bytes(&mut buf).unwrap();
+                }
+                store.write(SaveKind::SecondaryHomotopy, b, &buf).unwrap();
+
+                for i in 0..num_gens {
+                    store
+                        .delete(
+                            SaveKind::SecondaryIntermediate,
+                            BidegreeGenerator::new(b, i),
+                        )
+                        .unwrap();
+                }
+            }
+
+            Ok(self.homotopies()[b.s()]
+                .homotopies
+                .add_generators_from_rows_ooo(b.t(), results))
+        }
     }
 
     /// Seed the zero homotopy at the bottom row `s = shift.s()`. The homotopies there are just zero;
@@ -695,7 +693,7 @@ impl<T> Liftable for SecondaryLiftable<T>
 where
     T: SecondaryLift + Send + Sync + 'static,
 {
-    fn prepare(&self, b: Bidegree) -> Option<LiftRequest<'_>> {
+    fn step<'a>(&'a self, b: Bidegree, lifter: &'a Lifter<'a>) -> Option<LiftStep<'a>> {
         let lift = &*self.0;
         let shift = lift.shift();
         // The homotopy source bidegree whose quasi-inverse solve happens at `b`.
@@ -709,7 +707,12 @@ where
             return None;
         }
 
-        lift.prepare_homotopy_step(source).into_request()
+        // Panics in `MultiLift` on an invalid (non-lifting) input, matching the `.unwrap()` in the
+        // single-lift driver [`SecondaryLift::compute_homotopy_step`].
+        Some(Box::pin(async move {
+            lift.homotopy_step_with(source, lifter).await?;
+            Ok(())
+        }))
     }
 
     fn lifts_through(&self, target: &dyn std::any::Any) -> bool {
